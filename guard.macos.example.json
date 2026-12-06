@@ -1,0 +1,21 @@
+{
+  "_note": "macOS/Linux 部署示例。复制成 guard.json 再改。roots[].depth：0=只护根本身，1=根+第一层，n=往下 n 层，-1=整棵子树。guard.json 是引擎与 CLI 的单一事实源。",
+  "sentinelName": "!000-guard",
+  "roots": [
+    {
+      "path": "/Users/you/projects",
+      "depth": 1,
+      "level": "sentinel"
+    },
+    {
+      "path": "~/projects",
+      "depth": 1,
+      "level": "sentinel"
+    },
+    {
+      "path": "~/.dsh",
+      "depth": 1,
+      "level": "sentinel"
+    }
+  ]
+}

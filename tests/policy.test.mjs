@@ -75,6 +75,40 @@ export function run() {
     check(name, v.verdict, v.matched, wantVerdict, wantRule);
   }
 
+  // ---- POSIX（macOS/Linux）路径：分隔符必须同时认 "/" ----
+  const posixRules = {
+    ...DEFAULT_RULES,
+    protectedRoots: [{ path: "/tmp/ws", depth: 1 }],
+  };
+  const posixCases = [
+    ["POSIX 受保护根", "rm -rf /tmp/ws", "block", "protected-root"],
+    ["POSIX 第一层", "rm -rf /tmp/ws/proj", "block", "protected-depth"],
+    ["POSIX 第二层（刻意不拦）", "rm -rf /tmp/ws/proj/src", "warn", "recursive-absolute"],
+    ["裸 ..", "rm -rf ..", "block", "dotdot"],
+    ["../x", "rm -rf ../x", "block", "dotdot"],
+    ["git clean -fdx（无路径，清 cwd）", "git clean -fdx", "block", "cwd-destructive"],
+    ["git clean --force（无路径）", "git clean --force", "block", "cwd-destructive"],
+    ["相对目录（放行）", "rm -rf ./build", "allow", null],
+  ];
+  for (const [name, command, wantVerdict, wantRule] of posixCases) {
+    const v = evaluate({ command, shell: "bash" }, posixRules);
+    check(name, v.verdict, v.matched, wantVerdict, wantRule);
+  }
+
+  // ---- 分段与引号屏蔽：别把"别处的东西"算到这条命令头上 ----
+  const segCases = [
+    ["提交信息里出现删除字样（不该当命令）", 'git commit -m "fix: describe git clean -fdx behaviour"', "allow", null],
+    ["echo 里的删除字样（不该当命令）", 'echo "rm -rf /"', "allow", null],
+    ["别的段有变量，不牵连本段的 rm", 'export PATH="$HOME/bin:$PATH"; rm -rf /tmp/build', "warn", "recursive-absolute"],
+    ["嵌套 shell 里的根删除（引号内仍是命令）", 'bash -c "rm -rf /"', "block", "root-target"],
+    ["&& 串起来的危险命令要拦", 'cd /tmp && rm -rf /tmp/ws', "block", "protected-root"],
+    ["注释里的删除字样（不该当命令）", '# rm -rf /\ngit status', "allow", null],
+  ];
+  for (const [name, command, wantVerdict, wantRule] of segCases) {
+    const v = evaluate({ command, shell: "bash" }, posixRules);
+    check(name, v.verdict, v.matched, wantVerdict, wantRule);
+  }
+
   // ---- 力度就是一个数字 ----
   const dial = [
     ["力度=0：第一层不再被拦", 0, `${WORKSPACE}\\tools`, "warn"],
