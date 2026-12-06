@@ -256,6 +256,112 @@ export function evaluateTargets(input, rules = DEFAULT_RULES) {
  * 文本前端：从命令原文抽出动词、目标、开关，再交给结构化核心。
  * 纯函数：同样的 event + rules 永远得到同样的 verdict。
  */
+/* ───────────────────── 文本预处理：分段与引号屏蔽 ───────────────────── */
+
+/**
+ * 按未加引号的 `;` / `&&` / `||` / `|` / 换行把命令切成独立段。
+ * 引号内的分隔符不切（`powershell -Command "a; b"` 必须保持整段）。
+ *
+ * 为什么要切：整条命令里任何一处 `$VAR` 都会让另一处的 `rm -rf` 被判成
+ * "变量展开的递归删除"。这是实测到的误报（2026-12-06：`export PATH="$HOME/..."`
+ * 加上另一行的 `rm -rf` 被整体拦下）。
+ */
+export function splitSegments(command) {
+  const out = [];
+  let buf = "";
+  let quote = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (quote) {
+      buf += ch;
+      if (ch === quote && command[i - 1] !== "\\") quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; buf += ch; continue; }
+    if (ch === "\n" || ch === ";") { out.push(buf); buf = ""; continue; }
+    if (ch === "&" && command[i + 1] === "&") { out.push(buf); buf = ""; i += 1; continue; }
+    if (ch === "&") { out.push(buf); buf = ""; continue; }
+    if (ch === "|") { out.push(buf); buf = ""; if (command[i + 1] === "|") i += 1; continue; }
+    buf += ch;
+  }
+  out.push(buf);
+  // 纯注释段不是命令（`# rm -rf /` 是给人看的），直接丢掉。
+  return out.map((s) => s.trim()).filter((s) => s.length > 0 && !s.startsWith("#"));
+}
+
+/** 段里是否显式调用了 shell 解释器（这类段里的引号内容是命令，不能屏蔽）。 */
+const SHELL_INTERPRETER =
+  /(^|[\s;&|(])(?:powershell|pwsh)(?:\.exe)?\s|(^|[\s;&|(])(?:bash|sh|zsh|dash|ksh)\s+-|(^|[\s;&|(])cmd(?:\.exe)?\s+\/[cC]\b/i;
+
+/** 把引号内的文本抹掉，只用于"有没有破坏性动词"的判定。 */
+function maskQuoted(segment) {
+  return segment.replace(/'[^']*'/g, "''").replace(/"[^"]*"/g, '""');
+}
+
+/**
+ * 动词判定用的视图：
+ * - 段里调用了 shell 解释器 → 用原文（`powershell -Command "Remove-Item ..."` 的动词在引号里）
+ * - 否则 → 屏蔽引号内容（`git commit -m "fix: git clean -fdx"` 里的动词是提交信息，不是命令）
+ * 路径与变量判定始终用原文。
+ */
+export function verbView(segment) {
+  return SHELL_INTERPRETER.test(segment) ? segment : maskQuoted(segment);
+}
+
+/** 取第一段引号里的内容（嵌套 shell 的命令载荷）。 */
+function nestedCommand(segment) {
+  const m = /"([^"]*)"|'([^']*)'/.exec(segment);
+  if (!m) return null;
+  const inner = (m[1] ?? m[2] ?? "").trim();
+  return inner.length > 0 ? inner : null;
+}
+
+/** 单个段的判定：动词 → 兜底规则 → 结构化核心。 */
+function evaluateSegment(segment, rules, depth = 0) {
+  if (depth > 3) return OK;
+
+  // 嵌套 shell：`bash -c "rm -rf /"` 的危险在引号里，递归进去判一次。
+  if (SHELL_INTERPRETER.test(segment)) {
+    const inner = nestedCommand(segment);
+    if (inner !== null) {
+      const nested = evaluateSegment(inner, rules, depth + 1);
+      if (nested.verdict !== "allow") return nested;
+    }
+  }
+
+  const view = verbView(segment);
+  const verb = rules.destructiveVerbs.find((d) => toRe(d.re).test(view));
+
+  if (!verb) {
+    // 没有已知破坏性动词，仍拦住把整个根交出去的最粗暴写法
+    if (/\brm\s+-[a-z]*[rf][a-z]*\s+\/(\s|$)/.test(view)) {
+      return block("root-target", "/", "rm 把 / 作为删除目标。");
+    }
+    return OK;
+  }
+
+  // 裸 ".." 作为删除目标（POSIX/macOS 常见手滑：rm -rf ..），extractPaths 抓不到裸点。
+  if (/(^|[\s;&|(])\.\.([\\/]|[\s;&|)]|$)/.test(segment) && toRe(rules.recursiveOrForce).test(segment)) {
+    return block("dotdot", "..", `${verb.id} 的目标含 ".."（未规范化的相对路径）`);
+  }
+
+  return evaluateTargets(
+    {
+      verb: verb.id,
+      targets: extractPaths(segment),
+      // git clean 的强制位写法多（-f / -fd / -fdx / --force），不在通用开关表里，单独补。
+      recursive:
+        toRe(rules.recursiveOrForce).test(segment) ||
+        (verb.id === "git-clean" && /(--force\b|-[a-z]*f[a-z]*\b)/.test(segment)),
+      usesVariable: toRe(rules.variableInterpolation).test(segment),
+      // 结构化调用方不传这个字段时保持 undefined —— 那条规则就不参与判定，
+      // 免得改坏已经自己解析过命令的适配器。
+      errorActionStop: ARMED_RE.test(segment),
+    },
+    rules
+  );
+}
+
 export function evaluate(event, rules = DEFAULT_RULES) {
   // 已经给了结构化目标的调用方可以直接走核心
   if (Array.isArray(event?.targets)) return evaluateTargets(event, rules);
@@ -263,33 +369,12 @@ export function evaluate(event, rules = DEFAULT_RULES) {
   const command = typeof event?.command === "string" ? event.command : "";
   if (!command.trim()) return OK;
 
-  const verb = rules.destructiveVerbs.find((d) => toRe(d.re).test(command));
-  // 裸 ".." 作为删除目标（POSIX/macOS 常见手滑：rm -rf ..），extractPaths 抓不到裸点，
-  // 这里在动词命中后做一次命令级兜底。
-  if (verb && /(^|[\s;&|(])\.\.([\\/]|[\s;&|)]|$)/.test(command) && toRe(rules.recursiveOrForce).test(command)) {
-    return block("dotdot", "..", `${verb.id} 的目标含 ".."（未规范化的相对路径）`);
+  // 逐段判定：block 优先，其次保留一条 warn。
+  let warn = OK;
+  for (const segment of splitSegments(command)) {
+    const verdict = evaluateSegment(segment, rules);
+    if (verdict.verdict === "block") return verdict;
+    if (verdict.verdict === "warn") warn = verdict;
   }
-  if (!verb) {
-    // 没有已知破坏性动词，仍拦住把整个根交出去的最粗暴写法
-    if (/\brm\s+-[a-z]*[rf][a-z]*\s+\/(\s|$)/.test(command)) {
-      return block("root-target", "/", "rm 把 / 作为删除目标。");
-    }
-    return OK;
-  }
-
-  return evaluateTargets(
-    {
-      verb: verb.id,
-      targets: extractPaths(command),
-      // git clean 的强制位写法多（-f / -fd / -fdx / --force），不在通用开关表里，单独补。
-      recursive:
-        toRe(rules.recursiveOrForce).test(command) ||
-        (verb.id === "git-clean" && /(--force\b|-[a-z]*f[a-z]*\b)/.test(command)),
-      usesVariable: toRe(rules.variableInterpolation).test(command),
-      // 结构化调用方不传这个字段时保持 undefined —— 那条规则就不参与判定，
-      // 免得改坏已经自己解析过命令的适配器。
-      errorActionStop: ARMED_RE.test(command),
-    },
-    rules
-  );
+  return warn;
 }

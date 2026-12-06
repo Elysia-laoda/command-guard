@@ -95,6 +95,20 @@ export function run() {
     check(name, v.verdict, v.matched, wantVerdict, wantRule);
   }
 
+  // ---- 分段与引号屏蔽：别把"别处的东西"算到这条命令头上 ----
+  const segCases = [
+    ["提交信息里出现删除字样（不该当命令）", 'git commit -m "fix: describe git clean -fdx behaviour"', "allow", null],
+    ["echo 里的删除字样（不该当命令）", 'echo "rm -rf /"', "allow", null],
+    ["别的段有变量，不牵连本段的 rm", 'export PATH="$HOME/bin:$PATH"; rm -rf /tmp/build', "warn", "recursive-absolute"],
+    ["嵌套 shell 里的根删除（引号内仍是命令）", 'bash -c "rm -rf /"', "block", "root-target"],
+    ["&& 串起来的危险命令要拦", 'cd /tmp && rm -rf /tmp/ws', "block", "protected-root"],
+    ["注释里的删除字样（不该当命令）", '# rm -rf /\ngit status', "allow", null],
+  ];
+  for (const [name, command, wantVerdict, wantRule] of segCases) {
+    const v = evaluate({ command, shell: "bash" }, posixRules);
+    check(name, v.verdict, v.matched, wantVerdict, wantRule);
+  }
+
   // ---- 力度就是一个数字 ----
   const dial = [
     ["力度=0：第一层不再被拦", 0, `${WORKSPACE}\\tools`, "warn"],
