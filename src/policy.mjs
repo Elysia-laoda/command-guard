@@ -48,7 +48,7 @@ export const DEFAULT_RULES = {
     { id: "erase", re: "\\berase\\b" },
     { id: "Clear-RecycleBin", re: "\\bClear-RecycleBin\\b" },
     { id: "Format-Volume", re: "\\bFormat-Volume\\b" },
-    { id: "git-clean", re: "\\bgit\\s+clean\\b[^\\n]*-[a-z]*f" },
+    { id: "git-clean", re: "\\bgit\\s+clean\\b[^\\n]*(--force\\b|-[a-z]*f[a-z]*\\b)" },
   ],
 
   /** 递归/强制开关：出现它，命令的杀伤面就从"一个文件"变成"一整棵树"。 */
@@ -119,9 +119,11 @@ export function protectedHit(p, protectedRoots, defaultDepth = 1) {
     const r = root.toLowerCase().replace(/\\+$/, "");
     if (!r) continue;
     if (low === r) return { root, depth: 0, limit };
-    if (low.startsWith(r + "\\")) {
-      const rest = low.slice(r.length + 1).replace(/\\+$/, "");
-      const d = rest.split("\\").filter(Boolean).length;
+    // POSIX/macOS：根用 "/" 分隔时同样要能匹配（原先只认反斜杠，/Users/... 永不命中）
+    for (const sep of ["\\", "/"]) {
+      if (!low.startsWith(r + sep)) continue;
+      const rest = low.slice(r.length + 1).replace(/[\\/]+$/, "");
+      const d = rest.split(/[\\/]/).filter(Boolean).length;
       if (limit < 0 || d <= limit) return { root, depth: d, limit };
     }
   }
@@ -139,7 +141,7 @@ export function insideProtectedRoot(p, protectedRoots) {
   for (const entry of protectedRoots ?? []) {
     const root = String(typeof entry === "string" ? entry : (entry?.path ?? "")).toLowerCase().replace(/\\+$/, "");
     if (!root) continue;
-    if (low === root || low.startsWith(root + "\\")) return true;
+    if (low === root || low.startsWith(root + "\\") || low.startsWith(root + "/")) return true;
   }
   return false;
 }
@@ -209,6 +211,12 @@ export function evaluateTargets(input, rules = DEFAULT_RULES) {
     }
   }
 
+  // 无目标但带强制开关（典型：git clean -fdx 清当前目录）——
+  // 命令文本里没有可核对的路径，杀伤面就是整个 cwd，直接拦。
+  if (recursive && targets.length === 0 && verb === "git-clean") {
+    return block("cwd-destructive", "(cwd)", `${verb} 带强制开关且没有指定路径：会清空当前工作目录`);
+  }
+
   // 规则 unarmed-recursive：受保护树内的递归删除必须上膛。
   // 放在受保护范围判定之后 —— 该拦的（protected-root / protected-depth）先拦，
   // 这条只补"本来会放行、但依赖哨兵兜底"的那一类。
@@ -256,6 +264,11 @@ export function evaluate(event, rules = DEFAULT_RULES) {
   if (!command.trim()) return OK;
 
   const verb = rules.destructiveVerbs.find((d) => toRe(d.re).test(command));
+  // 裸 ".." 作为删除目标（POSIX/macOS 常见手滑：rm -rf ..），extractPaths 抓不到裸点，
+  // 这里在动词命中后做一次命令级兜底。
+  if (verb && /(^|[\s;&|(])\.\.([\\/]|[\s;&|)]|$)/.test(command) && toRe(rules.recursiveOrForce).test(command)) {
+    return block("dotdot", "..", `${verb.id} 的目标含 ".."（未规范化的相对路径）`);
+  }
   if (!verb) {
     // 没有已知破坏性动词，仍拦住把整个根交出去的最粗暴写法
     if (/\brm\s+-[a-z]*[rf][a-z]*\s+\/(\s|$)/.test(command)) {
@@ -268,7 +281,10 @@ export function evaluate(event, rules = DEFAULT_RULES) {
     {
       verb: verb.id,
       targets: extractPaths(command),
-      recursive: toRe(rules.recursiveOrForce).test(command),
+      // git clean 的强制位写法多（-f / -fd / -fdx / --force），不在通用开关表里，单独补。
+      recursive:
+        toRe(rules.recursiveOrForce).test(command) ||
+        (verb.id === "git-clean" && /(--force\b|-[a-z]*f[a-z]*\b)/.test(command)),
       usesVariable: toRe(rules.variableInterpolation).test(command),
       // 结构化调用方不传这个字段时保持 undefined —— 那条规则就不参与判定，
       // 免得改坏已经自己解析过命令的适配器。

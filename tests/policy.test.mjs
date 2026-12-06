@@ -75,6 +75,26 @@ export function run() {
     check(name, v.verdict, v.matched, wantVerdict, wantRule);
   }
 
+  // ---- POSIX（macOS/Linux）路径：分隔符必须同时认 "/" ----
+  const posixRules = {
+    ...DEFAULT_RULES,
+    protectedRoots: [{ path: "/tmp/ws", depth: 1 }],
+  };
+  const posixCases = [
+    ["POSIX 受保护根", "rm -rf /tmp/ws", "block", "protected-root"],
+    ["POSIX 第一层", "rm -rf /tmp/ws/proj", "block", "protected-depth"],
+    ["POSIX 第二层（刻意不拦）", "rm -rf /tmp/ws/proj/src", "warn", "recursive-absolute"],
+    ["裸 ..", "rm -rf ..", "block", "dotdot"],
+    ["../x", "rm -rf ../x", "block", "dotdot"],
+    ["git clean -fdx（无路径，清 cwd）", "git clean -fdx", "block", "cwd-destructive"],
+    ["git clean --force（无路径）", "git clean --force", "block", "cwd-destructive"],
+    ["相对目录（放行）", "rm -rf ./build", "allow", null],
+  ];
+  for (const [name, command, wantVerdict, wantRule] of posixCases) {
+    const v = evaluate({ command, shell: "bash" }, posixRules);
+    check(name, v.verdict, v.matched, wantVerdict, wantRule);
+  }
+
   // ---- 力度就是一个数字 ----
   const dial = [
     ["力度=0：第一层不再被拦", 0, `${WORKSPACE}\\tools`, "warn"],

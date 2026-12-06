@@ -261,3 +261,20 @@ node adapters/dsh/scripts/allow.mjs list | revoke "<路径>" | purge | resume
 ## 许可
 
 MIT。
+
+## macOS / POSIX 支持
+
+引擎原本按 Windows 的形状写路径判定（只认 `\\` 分隔符），在 macOS/Linux 上会出现三个盲区：
+
+| 症状 | 原因 | 现在 |
+|---|---|---|
+| 受保护根对 `/Users/...` 永不命中 | `protectedHit()` 只按 `\\` 切分 | 同时认 `/` 与 `\\` |
+| `rm -rf ..` 放行 | `extractPaths()` 抓不到裸 `..` | 动词命中后做命令级兜底 |
+| `git clean -fdx` 放行 | `-fdx` 不在通用递归开关表里 | 单独识别 git clean 的强制位；无路径时判 `cwd-destructive` |
+
+macOS 部署时的两点差别：
+
+- **只有命令层**：哨兵目录 `!000-guard`、ACL、`Remove-Item` 垫片、`-ErrorAction Stop` 都是 Windows/PowerShell 专用，macOS 上不生效。拦住删除靠的是适配器在 `tools/pre-execute` 的判定。
+- **配置换成本机路径**：把 [`guard.macos.example.json`](./guard.macos.example.json) 复制成 `guard.json`，改成自己的受保护根。同时写 `/Users/you/...` 与 `~/...` 两种写法，因为引擎不会替你展开 `~`。
+
+自测：`node src/cli.mjs selftest`（含 8 条 POSIX 用例）。
